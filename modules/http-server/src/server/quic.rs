@@ -65,7 +65,17 @@ pub struct QuicTlsResolver {
 impl QuicTlsResolver {
     #[inline]
     pub fn resolve(&self, ip: &IpAddr) -> Option<Arc<quinn::ServerConfig>> {
-        self.host.get(ip).cloned().or_else(|| self.fallback.clone())
+        if let Some(config) = self.host.get(ip) {
+            return Some(config.clone());
+        }
+        // Dual-stack listeners: a `localhost` client may arrive on the other
+        // family's loopback address than the one this config is keyed by.
+        if let Some(fallback_ip) = super::tls_resolve::loopback_family_fallback(*ip) {
+            if let Some(config) = self.host.get(&fallback_ip) {
+                return Some(config.clone());
+            }
+        }
+        self.fallback.clone()
     }
 }
 

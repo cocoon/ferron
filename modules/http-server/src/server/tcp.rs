@@ -1,7 +1,7 @@
 //! TCP listener and connection handling
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, BorrowedFd};
 #[cfg(windows)]
@@ -32,6 +32,31 @@ pub(crate) struct TcpListenerOptions {
     pub recv_buffer_size: Option<usize>,
     pub backlog: Option<i32>,
     pub multipath: bool,
+}
+
+/// TLS certificate lookup with a loopback family fallback.
+///
+/// The listener binds dual-stack ([::]), so a `localhost` client may arrive
+/// on ::1 even when the server block (and its certificate) is keyed to
+/// 127.0.0.1. On a miss, retry with the other family's loopback address;
+/// an exact entry always wins. See `loopback_family_fallback`.
+fn lookup_tls_with_loopback_fallback(
+    tls_resolver: &super::tls_resolve::TlsResolverRadixTree,
+    ip: IpAddr,
+    sni: Option<&str>,
+) -> Option<Arc<dyn ferron_tls::TlsResolver>> {
+    let direct = match sni {
+        Some(host) => tls_resolver.lookup_ip_and_hostname(ip, host),
+        None => tls_resolver.lookup_ip(ip),
+    };
+    if direct.is_some() {
+        return direct;
+    }
+    let fallback_ip = super::tls_resolve::loopback_family_fallback(ip)?;
+    match sni {
+        Some(host) => tls_resolver.lookup_ip_and_hostname(fallback_ip, host),
+        None => tls_resolver.lookup_ip(fallback_ip),
+    }
 }
 
 pub struct TcpListenerHandle {
@@ -297,11 +322,11 @@ impl TcpListenerHandle {
                                 local_addr.ip(),
                                 hinted_hostname.as_deref(),
                             );
-                            let resolver = if let Some(sni) = sni.as_deref() {
-                                tls_resolver.lookup_ip_and_hostname(local_addr.ip(), sni)
-                            } else {
-                                tls_resolver.lookup_ip(local_addr.ip())
-                            };
+                            let resolver = lookup_tls_with_loopback_fallback(
+                                tls_resolver,
+                                local_addr.ip(),
+                                sni.as_deref(),
+                            );
                             if let Some(resolver) = resolver {
                                 let handshake_start = Instant::now();
                                 let tls_stream_option = match
@@ -501,6 +526,15 @@ impl TcpListenerHandle {
                                     emit_connections_active(&tls_observability, &host, -1);
                                 }
                             } else {
+                                // No certificate matched the arrival address/SNI. The
+                                // client only sees a generic TLS alert (49 "access
+                                // denied"), so make the rejection visible in the log.
+                                log_warn!(
+                                    "No TLS certificate configured for local address {} (client: {}, SNI: {}) - rejecting TLS connection",
+                                    local_addr.ip(),
+                                    remote_addr.ip(),
+                                    hinted_hostname.as_deref().unwrap_or("_no_sni")
+                                );
                                 // Construct empty rustls `ServerConfig`
                                 if let Ok(b) = rustls::ServerConfig::builder_with_provider(
                                       Arc::new(rustls::crypto::aws_lc_rs::default_provider())
