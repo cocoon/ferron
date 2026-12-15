@@ -355,7 +355,47 @@ async fn connect_tcp(
         Ok(s) => s,
         Err(e) => return Err(classify_connect_error(e.kind(), "TCP", &e.to_string())),
     };
+    // WORKAROUND (zincio ConnectOp, Windows poll mode): `PollTcpStream::connect`
+    // can return while the socket is still in SYN_SENT, because ConnectOp's
+    // completion check (`getpeername`) succeeds prematurely on Windows — the
+    // peer address is reported even before the handshake finished. The first
+    // read then fails with WSAENOTCONN (10057), which kills hyper's connection
+    // task ("operation was canceled" -> 502 -> circuit breaker opens).
+    // The local address is only committed once the handshake completes
+    // (0.0.0.0/:: while SYN_SENT), so wait for it — bounded, since the caller
+    // may still apply its own connection timeout on top.
+    if !wait_for_established(&tcp).await {
+        return Err(ProxyError::ConnectFailed(format!(
+            "TCP connect to {addr} did not establish in time"
+        )));
+    }
     Ok(tcp)
+}
+
+/// Waits up to ~2 s until the TCP handshake has completed, i.e. the socket's
+/// local address is committed (no longer the unspecified address). Used by
+/// [`connect_tcp`] to work around zincio's premature connect completion on
+/// Windows. Returns `false` if the handshake never completed in time.
+async fn wait_for_established(tcp: &zincio::net::PollTcpStream) -> bool {
+    // Fast path: already established (loopback, fast LAN) — one syscall.
+    if let Ok(local) = tcp.local_addr() {
+        if !local.ip().is_unspecified() {
+            return true;
+        }
+    }
+    // Slow path: still SYN_SENT — poll in 1 ms steps until committed.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        zincio::time::sleep(std::time::Duration::from_millis(1)).await;
+        if let Ok(local) = tcp.local_addr() {
+            if !local.ip().is_unspecified() {
+                return true;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+    }
 }
 
 /// Unix connect adapter: establish a Unix stream and classify the failure.
