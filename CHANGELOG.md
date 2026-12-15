@@ -37,6 +37,7 @@
 - **Many HTTP correctness improvements**: improved overall HTTP protocol correctness (see [`zincio-http` changelog](https://github.com/ferronweb/zincio-http/blob/main/CHANGELOG.md#zincio-http-0416)).
 - **Proper extended CONNECT support**: previously, extended CONNECT requests for HTTP/2 and HTTP/3 were not handled correctly, which could lead to connection stalls or dropped connections. This has been fixed.
 - **`mtls.cn` variable fix**: fixed `mtls.cn` resolving to an empty string due to improper parsing of the common name (CN) of the client certificate. ([GitHub issue](https://github.com/ferronweb/ferron/issues/1027))
+- **TLS certificate lookup fix for dual-stack listeners**: with an address-scoped server block, clients arriving via the other loopback address family (e.g. `localhost` over `::1` while the block is keyed to `127.0.0.1`) missed the certificate lookup and were rejected with a cryptic TLS alert 49 "access denied". Certificate lookup now falls back between the loopback address families (`::1` <-> `127.0.0.1`); exact matches still win, non-loopback addresses are unaffected, and unmatched TLS rejections are now logged.
 
 #### Reverse proxy
 

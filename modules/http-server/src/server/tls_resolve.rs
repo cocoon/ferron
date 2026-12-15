@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use crate::server::sni::HostnameRadixTree;
@@ -107,6 +107,23 @@ impl<T: Clone> RadixTree<T> {
 
         // 3) hostname-only (includes root_data fallback)
         self.lookup_hostname(hostname)
+    }
+}
+
+/// Returns the loopback address of the other IP family.
+///
+/// TCP/QUIC listeners bind dual-stack ([::]), so a client connecting to
+/// `localhost` may arrive on ::1 even when the server block (and its TLS
+/// certificate) is keyed to 127.0.0.1 - and vice versa. Address-keyed
+/// certificate lookups should fall back to the other family's loopback
+/// on a miss so both loopback addresses resolve to the same certificate.
+/// Returns None for non-loopback addresses.
+#[inline]
+pub fn loopback_family_fallback(ip: IpAddr) -> Option<IpAddr> {
+    match ip {
+        IpAddr::V6(v6) if v6.is_loopback() => Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        IpAddr::V4(v4) if v4.is_loopback() => Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+        _ => None,
     }
 }
 
@@ -332,5 +349,30 @@ mod tests {
         let found = tree.lookup_ip_and_hostname(ip, "example.com");
         assert!(found.is_some());
         assert_eq!(found.unwrap(), "root-resolver");
+    }
+
+    #[test]
+    fn test_loopback_family_fallback() {
+        let v6_loopback = IpAddr::V6("::1".parse().unwrap());
+        assert_eq!(
+            loopback_family_fallback(v6_loopback),
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+
+        let v4_loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        assert_eq!(
+            loopback_family_fallback(v4_loopback),
+            Some(IpAddr::V6(Ipv6Addr::LOCALHOST))
+        );
+
+        // Non-loopback addresses have no fallback.
+        assert_eq!(
+            loopback_family_fallback(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
+            None
+        );
+        assert_eq!(
+            loopback_family_fallback(IpAddr::V6("2001:db8::1".parse().unwrap())),
+            None
+        );
     }
 }
